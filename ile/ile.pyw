@@ -5,7 +5,10 @@ plays (Deezer, a browser, any app that reports to the Windows media
 controls) the pill shows the cover and a moving wave instead of the time.
 Hover to open it, use the mouse wheel to switch page: Lecteur, Calendrier,
 Météo, Minuteur (5 to 45 minutes, the countdown shows in the pill, a beep at the end;
-another program can start it through minuteur.json), then one page per information card placed
+another program can start it through minuteur.json), Contrôles (volume, screen brightness over DDC/CI,
+Wi-Fi, Bluetooth, screen capture, lock), Claude (the Claude Code sessions reported by
+claude_hook.py: the pill shows when Claude works, waits for an answer or has finished),
+then one page per information card placed
 "dans la bulle" in Widgets Bureau (Ma journée, Mails, Réseau, Mises à jour, Pense-bête). Sizes follow the Dynamic Island Windhawk mod. Colors follow the
 wallpaper seen around the bubble. Right-click for the menu.
 """
@@ -40,7 +43,8 @@ from commun import (DEFAULT_PALETTE, DESKTOP_CLASSES, KEY, alpha, LABEL, S,  # n
                     SAMPLE_EVERY, VALUE, data_dir, glide, hexc, palette_from, rounded,
                     sample_wallpaper)
 import infos  # noqa: E402
-from commun import bubble_cards, get_bubble_front  # noqa: E402
+import controles  # noqa: E402
+from commun import bubble_cards, get_bubble_front, taskbar_guard  # noqa: E402
 
 DATA = data_dir(__file__)
 # the installed .exe keeps every widget's files in one folder: the monitor already uses position.json
@@ -51,8 +55,15 @@ TOP = 10  # default gap between the screen top and the bubble
 IDLE_H, IDLE_PAD = 36, 16
 MEDIA_W, MEDIA_H = 150, 44
 OPEN_W, OPEN_H = 380, 184
-PAGES = ["Lecteur", "Calendrier", "Météo", "Minuteur"]
-TIMER_PAGE = 3
+PAGES = ["Lecteur", "Calendrier", "Météo", "Minuteur", "Contrôles", "Claude"]
+TIMER_PAGE, CONTROL_PAGE, CLAUDE_PAGE = 3, 4, 5
+CLAUDE = "#D97757"  # Claude's orange
+READY_SHOW = 20  # seconds "Claude a fini" stays in the pill
+SLIDER_X0, SLIDER_X1 = 64, OPEN_W - 72  # volume and brightness bars
+SLIDERS = {"vol": 58, "lum": 96}  # slider -> row centre y
+TILE_Y0, TILE_Y1 = 120, 166
+TILES = (("wifi", "\ue701", "Wi-Fi"), ("bluetooth", "\ue702", "Bluetooth"),
+         ("capture", "\ue722", "Capture"), ("lock", "\ue72e", "Verrouiller"))
 PRESETS = (5, 15, 25, 45)  # minutes
 DONE_SHOW = 12  # seconds the "Terminé" message stays
 CARD_ROWS = 5  # rows shown on a card page
@@ -360,9 +371,16 @@ class Ile:
         self.f_big = tkfont.Font(family="Segoe UI Semibold", size=24)
         self.f_sym = tkfont.Font(family="Segoe UI Symbol", size=22)
         self.f_sym_small = tkfont.Font(family="Segoe UI Symbol", size=13)
+        icons = "Segoe Fluent Icons" if "Segoe Fluent Icons" in tkfont.families() else "Segoe MDL2 Assets"
+        self.f_icon = tkfont.Font(family=icons, size=13)
+        self.f_icon_small = tkfont.Font(family=icons, size=10)
 
         self.media, self.weather = Media(), Weather()
         self.timer = Timer()
+        self.volume, self.bright, self.radios = controles.Volume(), controles.Brightness(), controles.Radios()
+        self.vol, self.vol_checked = None, 0.0  # (percent, muted)
+        self.slider = None  # slider being dragged
+        self.claude, self.claude_checked = [], 0.0  # Claude Code sessions
         self.cards, self.cards_checked = [], 0.0  # information cards placed in the bubble
         self.feeds = {}  # card name -> {"src", "rows", "note", "next", "busy"}
         self.pal, self.target = dict(DEFAULT_PALETTE), dict(DEFAULT_PALETTE)
@@ -391,6 +409,7 @@ class Ile:
         self.cv.bind("<MouseWheel>", self.on_wheel)
         self.cv.bind("<Button-1>", self.on_click)
         self.cv.bind("<B1-Motion>", self.on_drag)
+        self.cv.bind("<ButtonRelease-1>", lambda e: setattr(self, "slider", None))
         self.cv.bind("<Button-3>", lambda e: self.menu.tk_popup(e.x_root, e.y_root))
         self.tick()
 
@@ -422,6 +441,9 @@ class Ile:
             self.save_anchor()
 
     def on_drag(self, e):
+        if self.slider and not self.unlocked.get():
+            self.set_slider(self.slider, self.slider_percent(e.x / S))
+            return
         if not self.unlocked.get():
             return
         sw, sh = win32api.GetSystemMetrics(0), win32api.GetSystemMetrics(1)
@@ -438,7 +460,9 @@ class Ile:
             self.collapse_job = None
         if not self.open:
             st, _ = self.media.snapshot()
-            self.page = TIMER_PAGE if self.timer.active() or self.timer.done_recently() else 0 if st else 1
+            agent = self.agent_pill()
+            self.page = CLAUDE_PAGE if agent and agent[0] in ("attention", "ready") else \
+                TIMER_PAGE if self.timer.active() or self.timer.done_recently() else 0 if st else 1
             self.open = True
 
     def on_leave(self, _e):
@@ -458,6 +482,11 @@ class Ile:
         self.open = False
 
     def on_wheel(self, e):
+        if self.open and self.page == CONTROL_PAGE:  # the wheel over a bar changes its value
+            name = self.slider_at(e.y / S)
+            if name:
+                self.set_slider(name, self.slider_value(name) + (5 if e.delta > 0 else -5))
+                return
         if self.open:
             self.page = (self.page + (-1 if e.delta > 0 else 1)) % (len(PAGES) + len(self.cards))
 
@@ -466,9 +495,20 @@ class Ile:
             self.grab = (e.x_root - self.anchor[0], e.y_root - self.anchor[1])
             return
         x, y = e.x / S, e.y / S
+        self.slider = None
         for x0, y0, x1, y1, action in self.hits:
             if x0 <= x <= x1 and y0 <= y <= y1:
-                if action.startswith("page:"):
+                if action.startswith("slider:"):
+                    self.slider = action[7:]
+                    self.set_slider(self.slider, self.slider_percent(x))
+                elif action.startswith("ctl:"):
+                    self.control(action[4:])
+                elif action.startswith("claude:"):
+                    i = int(action[7:])
+                    if i < len(self.claude):
+                        threading.Thread(target=controles.focus_session, args=(self.claude[i],),
+                                         daemon=True).start()
+                elif action.startswith("page:"):
                     self.page = int(action[5:])
                 elif action.startswith("card:"):
                     self.card_click(action)
@@ -487,15 +527,21 @@ class Ile:
     # -------------------------------------------------------- loop
 
     def goal_size(self, st):
-        if self.open and self.page >= len(PAGES):
-            rows = len(self.card_rows()[0][:CARD_ROWS])
-            return OPEN_W, max(OPEN_H, CARD_Y0 + rows * (CARD_ROW_H + CARD_GAP) + 14)
+        if self.open and (self.page >= len(PAGES) or self.page == CLAUDE_PAGE):
+            rows = self.card_rows()[0] if self.page >= len(PAGES) else self.claude_rows()
+            return OPEN_W, max(OPEN_H, CARD_Y0 + len(rows[:CARD_ROWS]) * (CARD_ROW_H + CARD_GAP) + 14)
         if self.open:
             return OPEN_W, OPEN_H
+        agent = self.agent_pill()
+        if agent and agent[0] != "working":
+            w = self.f_pill.measure(agent[1]) / S + 2 * IDLE_PAD + 26
+            return max(120, round(w / 2) * 2), IDLE_H
         if st and st["playing"]:
             return MEDIA_W, MEDIA_H
         clock, day = self.clock_texts()
         w = (self.f_pill.measure(clock) + self.f_pill_dim.measure(day)) / S + 2 * IDLE_PAD + 19
+        if agent:  # Claude works: a small turning mark before the time
+            w += 22
         return max(120, round(w / 2) * 2), IDLE_H
 
     def clock_texts(self):
@@ -621,6 +667,9 @@ class Ile:
     def frame(self):
         """One frame. True while the bubble is resizing or music plays (redraw fast)."""
         self.update_cards()
+        self.update_claude()
+        if self.open and self.page == CONTROL_PAGE:
+            self.update_controls()
         if self.timer.poll():  # the countdown just ended: beep and show it
             ring()
             if not self.unlocked.get():
@@ -657,6 +706,10 @@ class Ile:
         if now - self.front_checked < 2:
             return
         self.front_checked = now
+        try:
+            taskbar_guard()  # never leave the screen without a taskbar
+        except Exception:
+            pass
         self.front = get_bubble_front()
         if self.front and not self.hidden:
             try:
@@ -703,7 +756,10 @@ class Ile:
         cv.delete("all")
         self.hits = []
         radius = h / 2 if h < 60 else 38
-        if self.unlocked.get() or (self.timer.done_recently() and int(time.monotonic() * 2) % 2):
+        agent = self.agent_pill()
+        if not self.open and agent and agent[0] == "attention" and int(time.monotonic() * 1.5) % 2:
+            rounded(cv, 1, 1, w - 1, h - 1, radius, fill=p["card"], outline=CLAUDE, width=2 * S)
+        elif self.unlocked.get() or (self.timer.done_recently() and int(time.monotonic() * 2) % 2):
             # coloured rim: the bubble can be dragged, or the timer just ended (blinks)
             rounded(cv, 1, 1, w - 1, h - 1, radius, fill=p["card"], outline=p["accent"], width=2 * S)
         else:
@@ -713,7 +769,10 @@ class Ile:
                 if self.page >= len(PAGES):
                     self.draw_card(p)
                 else:
-                    [self.draw_player, self.draw_calendar, self.draw_weather, self.draw_timer][self.page](p, st, art)
+                    [self.draw_player, self.draw_calendar, self.draw_weather, self.draw_timer,
+                     self.draw_controls, self.draw_claude][self.page](p, st, art)
+            elif self.agent_pill() and self.agent_pill()[0] != "working":
+                self.draw_agent_pill(p, *self.agent_pill())
             elif st and st["playing"]:
                 self.draw_media_pill(p, st, art)
             else:
@@ -756,6 +815,12 @@ class Ile:
     def draw_clock_pill(self, p):
         clock, day = self.clock_texts()
         x = IDLE_PAD
+        if self.agent_pill():  # Claude works: a turning arc in Claude's orange
+            cy, r = IDLE_H / 2, 6
+            self.cv.create_oval(x, cy - r, x + 2 * r, cy + r, outline=p["track"], width=2 * S)
+            self.cv.create_arc(x, cy - r, x + 2 * r, cy + r, start=-(time.monotonic() * 300) % 360,
+                               extent=110, style="arc", outline=CLAUDE, width=2 * S)
+            x += 22
         self.text(x, IDLE_H / 2, clock, self.f_pill, VALUE)
         x += self.f_pill.measure(clock) / S + 9
         self.cv.create_line(x, 10, x, IDLE_H - 10, fill=p["track"])
@@ -858,6 +923,9 @@ class Ile:
 
     def draw_card(self, p):
         rows, note, title = self.card_rows()
+        self.draw_rows(p, rows, note, title, "card")
+
+    def draw_rows(self, p, rows, note, title, prefix):
         self.page_title(p, title.upper())
         if note:
             self.text(OPEN_W - 24, 18, self.fit(note, self.f_tiny, 160), self.f_tiny, LABEL, "e")
@@ -880,7 +948,7 @@ class Ile:
             self.text(tx, vy, self.fit(r.get("value", ""), self.f_pill, x1 - tx - 10 - rw), self.f_pill,
                       r.get("value_color") or VALUE)
             if r.get("action"):
-                self.hits.append((x0, y, x1, y + CARD_ROW_H, f"card:{i}"))
+                self.hits.append((x0, y, x1, y + CARD_ROW_H, f"{prefix}:{i}"))
         if len(rows) > CARD_ROWS:
             self.text(OPEN_W / 2, CARD_Y0 + CARD_ROWS * (CARD_ROW_H + CARD_GAP) + 2,
                       f"+ {len(rows) - CARD_ROWS} autres", self.f_tiny, LABEL, "center")
@@ -920,6 +988,146 @@ class Ile:
             self.cv.create_polygon(cx - 5, cy - 9, cx - 5, cy + 9, cx + 9, cy, fill=VALUE)
         cx = OPEN_W - 40  # reset: a small square
         self.cv.create_rectangle(cx - 5, cy - 5, cx + 5, cy + 5, fill=VALUE, width=0)
+
+    # -------------------------------------------------------- Claude Code
+
+    def update_claude(self):
+        now = time.monotonic()
+        if now - self.claude_checked >= 0.5:
+            self.claude_checked = now
+            self.claude = controles.claude_sessions()
+
+    def agent_pill(self):
+        """(kind, text) the pill shows for Claude Code, or None. attention > working > ready."""
+        waiting = [s for s in self.claude if s.get("kind") == "attention"]
+        if waiting:
+            return "attention", f"{waiting[0]['project']} : Claude {controles.describe(waiting[0])}"
+        working = [s for s in self.claude if s.get("kind") == "working"]
+        if working:
+            return "working", working[0]["project"]
+        now = time.time()
+        done = [s for s in self.claude if s.get("kind") in ("ready", "error")
+                and now - s.get("at", 0) < READY_SHOW]
+        if done:
+            return done[0]["kind"], f"{done[0]['project']} : Claude {controles.describe(done[0])}"
+        return None
+
+    def draw_agent_pill(self, p, kind, text):
+        cy, x = IDLE_H / 2, IDLE_PAD
+        color = {"attention": CLAUDE, "ready": "#4CC38A", "error": "#E5484D"}[kind]
+        glyph = {"attention": "\ue7ba", "ready": "\ue73e", "error": "\ue711"}[kind]  # warning, check, cancel
+        self.text(x + 7, cy, glyph, self.f_icon_small, color, "center")
+        self.text(x + 22, cy, text, self.f_pill, VALUE)
+
+    def claude_rows(self):
+        colors = {"attention": CLAUDE, "working": CLAUDE, "ready": "#4CC38A", "error": "#E5484D"}
+        rows = []
+        for s in self.claude:
+            color = colors.get(s.get("kind"))
+
+            def dot(cv, x, y, c, spin=s.get("kind") == "working"):
+                cv.create_oval(x - 5, y - 5, x + 5, y + 5, fill=c, width=0)
+                if spin:
+                    cv.create_arc(x - 9, y - 9, x + 9, y + 9, start=-(time.monotonic() * 300) % 360,
+                                  extent=100, style="arc", outline=c, width=1.6 * S)
+            rows.append({"icon": dot, "color": color, "label": f"Claude {controles.describe(s)}",
+                         "value": s.get("project", "Claude"), "action": True,
+                         "right": controles.since_text(s.get("since", s.get("at", 0)))})
+        return rows
+
+    def draw_claude(self, p, _st, _art):
+        rows = self.claude_rows()
+        if not rows:
+            self.page_title(p, "CLAUDE CODE")
+            self.text(OPEN_W / 2, OPEN_H / 2 - 8, "Aucune session en cours", self.f_title, LABEL, "center")
+            self.text(OPEN_W / 2, OPEN_H / 2 + 16, "Le suivi commence à ta prochaine question",
+                      self.f_small, LABEL, "center")
+            return
+        self.draw_rows(p, rows, "clic = ouvrir la fenêtre", "Claude Code", "claude")
+
+    # -------------------------------------------------------- control centre
+
+    def update_controls(self):
+        now = time.monotonic()
+        if now - self.vol_checked >= 0.5 and self.slider != "vol":
+            self.vol_checked = now
+            self.vol = self.volume.get()
+        self.radios.refresh()
+
+    def slider_at(self, y):
+        return next((n for n, cy in SLIDERS.items() if abs(y - cy) <= 16), None)
+
+    def slider_value(self, name):
+        if name == "vol":
+            return self.vol[0] if self.vol else 0
+        return self.bright.value or 0
+
+    @staticmethod
+    def slider_percent(x):
+        return max(0, min(100, round((x - SLIDER_X0) * 100 / (SLIDER_X1 - SLIDER_X0))))
+
+    def set_slider(self, name, value):
+        value = max(0, min(100, value))
+        if name == "vol":
+            self.volume.set(value)
+            self.vol = (value, False if value > 0 else (self.vol[1] if self.vol else False))
+            self.vol_checked = time.monotonic()
+        else:
+            self.bright.set(value)
+
+    def control(self, name):
+        if name == "mute":
+            self.volume.toggle_mute()
+            self.vol_checked = 0.0
+        elif name in ("wifi", "bluetooth"):
+            self.radios.toggle(name)
+        elif name == "capture":
+            self.open = False
+            self.root.after(350, controles.screen_capture)  # let the bubble shrink first
+        elif name == "lock":
+            controles.lock_pc()
+
+    def draw_slider(self, p, name, glyph, value, enabled, glyph_action=None):
+        cy = SLIDERS[name]
+        self.text(36, cy, glyph, self.f_icon, VALUE if enabled else LABEL, "center")
+        if glyph_action:
+            self.hits.append((20, cy - 16, 52, cy + 16, glyph_action))
+        x0, x1 = SLIDER_X0, SLIDER_X1
+        self.cv.create_line(x0, cy, x1, cy, fill=p["track"], width=8 * S, capstyle="round")
+        if not enabled:
+            return
+        x = x0 + (x1 - x0) * value / 100
+        if value > 0:
+            self.cv.create_line(x0, cy, x, cy, fill=p["accent"], width=8 * S, capstyle="round")
+        self.cv.create_oval(x - 7, cy - 7, x + 7, cy + 7, fill=VALUE, outline=p["accent"], width=1.6 * S)
+        self.text(OPEN_W - 24, cy, f"{value} %", self.f_small, VALUE, "e")
+        self.hits.append((x0 - 10, cy - 14, x1 + 10, cy + 14, f"slider:{name}"))
+
+    def draw_controls(self, p, _st, _art):
+        self.page_title(p, "CONTRÔLES")
+        vol = self.vol
+        muted = bool(vol and vol[1])
+        glyph = "\ue74f" if muted else "\ue767"  # mute, volume
+        self.draw_slider(p, "vol", glyph, 0 if muted else (vol[0] if vol else 0), vol is not None, "ctl:mute")
+        lum = self.bright.value
+        if lum is False:
+            self.text(36, SLIDERS["lum"], "\ue706", self.f_icon, LABEL, "center")
+            self.text(SLIDER_X0, SLIDERS["lum"], "Luminosité : écran non compatible", self.f_small, LABEL)
+        else:
+            self.draw_slider(p, "lum", "\ue706", lum or 0, lum is not None)
+        gap = 8
+        tw = (OPEN_W - 48 - gap * (len(TILES) - 1)) / len(TILES)
+        for i, (name, glyph, label) in enumerate(TILES):
+            x = 24 + i * (tw + gap)
+            on = self.radios.state.get(name) if name in ("wifi", "bluetooth") else False
+            missing = name in ("wifi", "bluetooth") and name not in self.radios.state
+            fill = p["accent"] if on else p["tile"]
+            rounded(self.cv, x, TILE_Y0, x + tw, TILE_Y1, 12, fill=fill, outline=fill)
+            fg = LABEL if missing else VALUE
+            self.text(x + tw / 2, TILE_Y0 + 16, glyph, self.f_icon_small, fg, "center")
+            self.text(x + tw / 2, TILE_Y0 + 34, label, self.f_tiny, fg, "center")
+            if not missing:
+                self.hits.append((x, TILE_Y0, x + tw, TILE_Y1, f"ctl:{name}"))
 
     def run(self):
         self.root.mainloop()

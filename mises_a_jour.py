@@ -42,8 +42,6 @@ def _version(cmd: list, env: dict) -> str:
     return found.group(0) if found else text[:40]
 
 
-
-
 def _upgrades() -> dict:
     env = _env()
     winget = _which("winget", env)
@@ -54,8 +52,10 @@ def _upgrades() -> dict:
                          encoding="utf-8", errors="replace").stdout
     # Columns are cut at the header's word positions: winget leaves a single space when a
     # name fills its column, so splitting on blanks would shift the columns.
-    rows, cuts, lines = [], None, out.splitlines()
+    rows, cuts, lines, explicit = [], None, out.splitlines(), False
     for i, line in enumerate(lines):
+        if "explicit" in line.lower():  # "need explicit targeting": winget --all skips them
+            explicit = True
         if line.startswith("---"):
             head = lines[i - 1] if i else ""
             cuts = [m.start() for m in re.finditer(r"\S+", head)]
@@ -66,15 +66,14 @@ def _upgrades() -> dict:
             continue
         cols = [line[a:b].strip() for a, b in zip(cuts, cuts[1:] + [len(line)])]
         if "." in cols[1] and cols[3]:
-            rows.append({"name": cols[0], "id": cols[1], "version": cols[2], "available": cols[3].split()[0]})
+            rows.append({"name": cols[0], "id": cols[1], "version": cols[2], "available": cols[3].split()[0],
+                         "explicit": explicit})
     if not rows:
         return {"ok": True, "upgrades": [], "speech": "Tout est à jour."}
     lines = [f"- {r['name']} ({r['id']}) : {r['version']} -> {r['available']}" for r in rows]
-    return {"ok": True, "upgrades": rows,
+    return {"ok": True, "upgrades": rows, 
             "speech": f"{len(rows)} mise{'s' if len(rows) > 1 else ''} à jour disponible{'s' if len(rows) > 1 else ''}.",
             "card": {"title": "Mises à jour disponibles", "content": "\n".join(lines)}}
-
-
 
 
 def _ollama_setup() -> tuple[Path | None, str, str]:
@@ -87,19 +86,11 @@ def _ollama_setup() -> tuple[Path | None, str, str]:
     offered = subprocess.run(["powershell", "-NoProfile", "-Command", script], capture_output=True,
                              text=True, timeout=20, creationflags=NO_WINDOW).stdout.strip()
     installed = _version([str(OLLAMA_EXE), "--version"], _env()) if OLLAMA_EXE.exists() else ""
-    if offered and offered == installed:
+    def num(v):
+        return tuple(int(x) for x in re.findall(r"\d+", v)[:4])
+    if offered and installed and num(offered) <= num(installed):  # same, or an old installer left behind
         return None, offered, installed
     return setups[0], offered, installed
-
-
-def _update_ollama() -> dict:
-    setup, _, _ = _ollama_setup()
-    if not setup:
-        return {"ok": True, "speech": "Ollama est déjà à jour."}
-    # The installer closes Ollama, updates it and starts it again (the mini brain waits a few seconds)
-    subprocess.Popen([str(setup), "/VERYSILENT", "/NORESTART", "/SUPPRESSMSGBOXES"],
-                     close_fds=True, creationflags=NO_WINDOW | DETACHED)
-    return {"ok": True, "speech": "Mise à jour d'Ollama lancée, il redémarre tout seul dans une minute."}
 
 
 def pending_updates() -> list:

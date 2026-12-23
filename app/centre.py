@@ -32,8 +32,10 @@ MAX_W = px(1720)  # content width cap on big screens
 WIDGETS = [
     ("moniteur", "Moniteur matériel", "CPU, GPU, RAM et réseau en direct, avec le bouton Optimiser."),
     ("disques", "Disques et USB", "Place et vitesse de chaque disque, éjection des clés USB, optimisation."),
-    ("ile", "La bulle", "En haut de l'écran : l'heure, la musique en cours, le calendrier et la météo."),
+    ("ile", "La bulle", "En haut de l'écran : l'heure, la musique, le calendrier, la météo, les contrôles (volume, luminosité, Wi-Fi, Bluetooth) et ce que fait Claude Code."),
     ("dock", "Volet latéral", "Tes logiciels au bord de l'écran, le volet sort quand la souris le touche."),
+    ("flottante", "Barre flottante", "À la place de la barre des tâches : tes applis dans un petit rectangle en bas, "
+                                     "les logiciels en arrière-plan et les notifications à droite."),
     ("barre", "Barre des tâches", "Se cache toute seule, volume à la molette, titres de l'Explorateur plus courts."),
     ("alttab", "Alt+Tab", "Le sélecteur de fenêtres avec de vrais aperçus."),
     ("journee", "Ma journée", "Tâches et rendez-vous du jour (organiseur en ligne et Outlook)."),
@@ -112,6 +114,15 @@ def preview(cv, mode, x, y, w, h):
         for i, c in enumerate((a, "#30a46c", "#f5a524", "#e5484d")):
             yy = y + px(16) + i * px(16)
             _rr(cv, x + w - px(22), yy, x + w - px(10), yy + px(12), px(4), fill=c, outline="")
+    elif mode == "flottante":
+        _screen(cv, x, y, w, h)
+        cx, by = x + w / 2, y + h - px(10)
+        _rr(cv, cx - px(46), by - px(18), cx + px(46), by, px(8), fill="#0b0b10", outline="")
+        for i, c in enumerate((a, "#f5a524", "#30a46c", "#3b82f6", "#e5484d")):
+            xx = cx - px(38) + i * px(16)
+            _rr(cv, xx, by - px(14), xx + px(11), by - px(4), px(3), fill=c, outline="")
+        _rr(cv, x + w - px(34), by - px(18), x + w - px(6), by, px(8), fill="#0b0b10", outline="")
+        cv.create_oval(x + w - px(26), by - px(12), x + w - px(19), by - px(5), fill=v, outline="")
     elif mode in ("journee", "mails", "reseau", "majs", "pensebete"):
         _rr(cv, x, y, x + w, y + h, px(12), fill=TILE, outline="")
         if mode == "pensebete":
@@ -263,6 +274,9 @@ class Runner:
             except psutil.Error:
                 pass
         self.procs[mode] = []
+        if mode == "flottante":
+            from commun import show_taskbar
+            show_taskbar()  # it hid the Windows taskbar while it ran
         if self.on_stop:
             self.on_stop(mode)
 

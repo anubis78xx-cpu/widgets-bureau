@@ -23,7 +23,7 @@ from pathlib import Path
 import psutil
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
-from commun import data_dir, get_barre_options  # noqa: E402
+from commun import data_dir, flottante_running, get_barre_options, taskbar_guard  # noqa: E402
 
 user32 = ctypes.WinDLL("user32", use_last_error=True)
 shell32 = ctypes.WinDLL("shell32")
@@ -68,6 +68,27 @@ class MONITORINFO(ctypes.Structure):
     _fields_ = [("cbSize", wt.DWORD), ("rcMonitor", wt.RECT), ("rcWork", wt.RECT),
                 ("dwFlags", wt.DWORD)]
 
+
+class LVITEMW(ctypes.Structure):
+    _fields_ = [("mask", wt.UINT), ("iItem", ctypes.c_int), ("iSubItem", ctypes.c_int),
+                ("state", wt.UINT), ("stateMask", wt.UINT), ("pszText", ctypes.c_void_p),
+                ("cchTextMax", ctypes.c_int), ("iImage", ctypes.c_int), ("lParam", wt.LPARAM),
+                ("iIndent", ctypes.c_int), ("iGroupId", ctypes.c_int), ("cColumns", wt.UINT),
+                ("puColumns", ctypes.c_void_p), ("piColFmt", ctypes.c_void_p), ("iGroup", ctypes.c_int)]
+
+
+kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+kernel32.OpenProcess.restype = wt.HANDLE
+kernel32.VirtualAllocEx.argtypes = [wt.HANDLE, ctypes.c_void_p, ctypes.c_size_t, wt.DWORD, wt.DWORD]
+kernel32.VirtualAllocEx.restype = ctypes.c_size_t
+kernel32.VirtualFreeEx.argtypes = [wt.HANDLE, ctypes.c_size_t, ctypes.c_size_t, wt.DWORD]
+kernel32.ReadProcessMemory.argtypes = [wt.HANDLE, ctypes.c_size_t, ctypes.c_void_p, ctypes.c_size_t, ctypes.c_void_p]
+kernel32.WriteProcessMemory.argtypes = [wt.HANDLE, ctypes.c_size_t, ctypes.c_void_p, ctypes.c_size_t, ctypes.c_void_p]
+kernel32.CloseHandle.argtypes = [wt.HANDLE]
+user32.GetWindowThreadProcessId.argtypes = [wt.HWND, ctypes.POINTER(wt.DWORD)]
+PROCESS_LV = 0x0008 | 0x0010 | 0x0020 | 0x0400  # VM_OPERATION | VM_READ | VM_WRITE | QUERY_INFORMATION
+MEM_COMMIT, MEM_RELEASE, PAGE_READWRITE = 0x1000, 0x8000, 0x04
+LVM_GETITEMCOUNT, LVM_SETITEMPOSITION, LVM_GETITEMPOSITION, LVM_GETITEMTEXTW = 0x1004, 0x100F, 0x1010, 0x1073
 
 HOOKPROC = ctypes.WINFUNCTYPE(ctypes.c_ssize_t, ctypes.c_int, wt.WPARAM, wt.LPARAM)
 WINEVENTPROC = ctypes.WINFUNCTYPE(None, wt.HANDLE, wt.DWORD, wt.HWND, wt.LONG, wt.LONG,
@@ -122,15 +143,37 @@ def tray():
     return user32.FindWindowW("Shell_TrayWnd", None)
 
 
+def unhide_tray():
+    """Shows the taskbar again when another program hid the window itself (the Bloom app does,
+    and leaves it hidden when it is closed by force). Skipped while Bloom runs."""
+    if flottante_running() or any((p.info["name"] or "").lower() == "bloom.exe"
+                                  for p in psutil.process_iter(["name"])):
+        return
+
+    @ctypes.WINFUNCTYPE(wt.BOOL, wt.HWND, wt.LPARAM)
+    def each(hwnd, _):
+        if class_name(hwnd) in ("Shell_TrayWnd", "Shell_SecondaryTrayWnd") and not user32.IsWindowVisible(hwnd):
+            user32.ShowWindow(hwnd, 8)  # SW_SHOWNA
+        return True
+    user32.EnumWindows(each, 0)
+
+
 def windhawk_running():
     return any(p.info["name"] and p.info["name"].lower() == "windhawk.exe"
                for p in psutil.process_iter(["name"]))
 
 
 def watch_windhawk():
+    n = 0
     while True:
-        state["windhawk"] = windhawk_running()
-        time.sleep(5)
+        if n % 3 == 0:
+            state["windhawk"] = windhawk_running()
+        try:
+            taskbar_guard()  # never leave the screen without a taskbar
+        except Exception:
+            pass
+        n += 1
+        time.sleep(2)
 
 
 def watch_options():
@@ -167,22 +210,111 @@ def desktop_icons():
     return found[0] if found and found[0] else None
 
 
+class IconPositions:
+    """Reads and sets the desktop icons' places. The icon list view lives in Explorer, so its
+    item texts and positions go through a buffer allocated inside Explorer's memory."""
+
+    def __init__(self, view):
+        self.view, self.proc, self.buf = view, None, None
+        pid = wt.DWORD()
+        user32.GetWindowThreadProcessId(view, ctypes.byref(pid))
+        self.proc = kernel32.OpenProcess(PROCESS_LV, False, pid.value)
+        if self.proc:
+            self.buf = kernel32.VirtualAllocEx(self.proc, None, 4096, MEM_COMMIT, PAGE_READWRITE)
+
+    def close(self):
+        if self.proc:
+            if self.buf:
+                kernel32.VirtualFreeEx(self.proc, self.buf, 0, MEM_RELEASE)
+            kernel32.CloseHandle(self.proc)
+        self.proc = self.buf = None
+
+    def _send(self, msg, wparam=0, lparam=0):
+        res = ctypes.c_size_t()
+        if not user32.SendMessageTimeoutW(self.view, msg, wparam, lparam, SMTO_ABORTIFHUNG, 1000,
+                                          ctypes.byref(res)):
+            raise OSError("desktop icons do not answer")
+        return res.value
+
+    def _read(self, offset, size):
+        out = ctypes.create_string_buffer(size)
+        if not kernel32.ReadProcessMemory(self.proc, self.buf + offset, out, size, None):
+            raise OSError("ReadProcessMemory")
+        return out.raw
+
+    def read(self):
+        """[(key, index, x, y)], key = icon name plus its rank among icons of the same name."""
+        if not self.buf:
+            return []
+        items, seen = [], {}
+        for i in range(self._send(LVM_GETITEMCOUNT)):
+            item = LVITEMW(iSubItem=0, pszText=self.buf + 512, cchTextMax=1700)
+            if not kernel32.WriteProcessMemory(self.proc, self.buf + 64, ctypes.byref(item),
+                                               ctypes.sizeof(item), None):
+                raise OSError("WriteProcessMemory")
+            n = self._send(LVM_GETITEMTEXTW, i, self.buf + 64)
+            name = self._read(512, n * 2).decode("utf-16-le", "replace")
+            self._send(LVM_GETITEMPOSITION, i, self.buf)
+            pt = wt.POINT.from_buffer_copy(self._read(0, ctypes.sizeof(wt.POINT)))
+            seen[name] = seen.get(name, 0) + 1
+            items.append((f"{name}\0{seen[name]}", i, pt.x, pt.y))
+        return items
+
+    def snapshot(self):
+        return {key: (x, y) for key, _, x, y in self.read()}
+
+    def restore(self, saved):
+        """Puts back every icon that Explorer moved. Returns how many moved back."""
+        moved = 0
+        for key, i, x, y in self.read():
+            if key in saved and saved[key] != (x, y):
+                sx, sy = saved[key]
+                self._send(LVM_SETITEMPOSITION, i, (sy & 0xFFFF) << 16 | (sx & 0xFFFF))
+                moved += 1
+        return moved
+
+
 def set_autohide(on):
-    """Each switch changes the work area, so Explorer lays the desktop icons out again: an icon
-    flashes at another spot and goes back. The icon view stays frozen during that relayout."""
+    """Each switch changes the work area, so Explorer lays the desktop icons out again: when the
+    taskbar comes back, the icons of the bottom row are pushed up and never return. Their places
+    are noted before the switch and put back after it, with the icon view frozen meanwhile."""
     if autohide_on() == on:
         return
-    icons = desktop_icons()
-    if icons:
-        user32.SendMessageTimeoutW(icons, WM_SETREDRAW, 0, 0, SMTO_ABORTIFHUNG, 500, None)
+    view = desktop_icons()
+    icons = IconPositions(view) if view else None
+    try:
+        saved = icons.snapshot() if icons else {}
+    except OSError:
+        saved = {}
+    if view:
+        user32.SendMessageTimeoutW(view, WM_SETREDRAW, 0, 0, SMTO_ABORTIFHUNG, 500, None)
     try:
         appbar(ABM_SETSTATE, ABS_AUTOHIDE if on else 0)
-        if icons:
+        if view:
             time.sleep(ICONS_SETTLE)
+            if saved:
+                try:
+                    icons.restore(saved)
+                except OSError:
+                    pass
     finally:
+        if view:
+            user32.SendMessageTimeoutW(view, WM_SETREDRAW, 1, 0, SMTO_ABORTIFHUNG, 500, None)
+            user32.RedrawWindow(view, None, None, RDW_REPAINT)
         if icons:
-            user32.SendMessageTimeoutW(icons, WM_SETREDRAW, 1, 0, SMTO_ABORTIFHUNG, 500, None)
-            user32.RedrawWindow(icons, None, None, RDW_REPAINT)
+            if saved:  # Explorer sometimes lays the icons out a second time, a moment later
+                threading.Timer(ICONS_SETTLE, _restore_late, (icons, saved)).start()
+            else:
+                icons.close()
+
+
+def _restore_late(icons, saved):
+    try:
+        icons.restore(saved)
+    except OSError:
+        pass
+    finally:
+        icons.close()
 
 
 def primary_monitor():
@@ -252,7 +384,7 @@ def auto_hide_loop(height):
     wanted, since = applied, time.monotonic()
     while True:
         time.sleep(CHECK_EVERY)
-        if state["windhawk"]:
+        if state["windhawk"] or flottante_running():  # the floating bar handles the taskbar
             continue
         try:
             if not state["opts"]["masquer"]:
@@ -360,7 +492,9 @@ def stop_running():
     """--stop: end the running copy and give the taskbar back."""
     try:
         proc = psutil.Process(int(PID_FILE.read_text()))
-        if proc.name() == psutil.Process().name():  # the pid may have been reused since
+        cmd = " ".join(proc.cmdline()).lower()
+        # the pid may have been reused since, even by another widget of the same .exe
+        if proc.name() == psutil.Process().name() and ("--barre" in cmd or "barre.pyw" in cmd):
             proc.terminate()
     except (OSError, ValueError, psutil.Error):
         pass
@@ -374,6 +508,7 @@ def main():
         return
     stop_running()  # only one copy at a time
     PID_FILE.write_text(str(psutil.Process().pid))
+    unhide_tray()
     _, info = primary_monitor()
     height = info.rcMonitor.bottom - info.rcWork.bottom
     if autohide_on() or height <= 0:

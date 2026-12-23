@@ -275,3 +275,70 @@ def rounded(cv, x0, y0, x1, y1, r, **kw):
     pts = [x0 + r, y0, x1 - r, y0, x1, y0, x1, y0 + r, x1, y1 - r, x1, y1,
            x1 - r, y1, x0 + r, y1, x0, y1, x0, y1 - r, x0, y0 + r, x0, y0]
     return cv.create_polygon(pts, smooth=True, **kw)
+
+
+# ---------------------------------------------------------------- Windows taskbar
+# The floating bar (flottante) hides the Windows taskbar while it runs. Everything that stops
+# it (the centre, --arreter) calls show_taskbar(), so the taskbar never stays hidden.
+
+FLOTTANTE_MUTEX = "WidgetsBureau-Flottante"
+
+
+def _tray_windows():
+    import ctypes
+    from ctypes import wintypes
+    user32 = ctypes.windll.user32
+    found = []
+
+    @ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
+    def each(hwnd, _):
+        buf = ctypes.create_unicode_buffer(64)
+        user32.GetClassNameW(hwnd, buf, 64)
+        if buf.value in ("Shell_TrayWnd", "Shell_SecondaryTrayWnd"):
+            found.append(hwnd)
+        return True
+    user32.EnumWindows(each, 0)
+    return found
+
+
+def taskbar_visible():
+    import ctypes
+    return any(ctypes.windll.user32.IsWindowVisible(h) for h in _tray_windows())
+
+
+def show_taskbar():
+    import ctypes
+    for h in _tray_windows():
+        ctypes.windll.user32.ShowWindow(h, 8)  # SW_SHOWNA
+
+
+def hide_taskbar():
+    import ctypes
+    for h in _tray_windows():
+        if ctypes.windll.user32.IsWindowVisible(h):
+            ctypes.windll.user32.ShowWindow(h, 0)  # SW_HIDE
+
+
+def flottante_running():
+    """True while the floating bar runs (it holds a named mutex)."""
+    import ctypes
+    k32 = ctypes.windll.kernel32
+    h = k32.OpenMutexW(0x00100000, False, FLOTTANTE_MUTEX)  # SYNCHRONIZE
+    if h:
+        k32.CloseHandle(h)
+        return True
+    return False
+
+
+def taskbar_guard():
+    """Safety net, run every few seconds by the bubble and the Barre widget: the Windows taskbar
+    hidden while the floating bar is not running (killed, crashed) is shown again at once."""
+    if taskbar_visible() or flottante_running():
+        return
+    try:
+        import psutil
+        if any((p.info["name"] or "").lower() == "bloom.exe" for p in psutil.process_iter(["name"])):
+            return
+    except Exception:
+        pass
+    show_taskbar()

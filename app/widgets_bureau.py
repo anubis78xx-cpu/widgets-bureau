@@ -14,6 +14,7 @@ Modes:
     --barre         the taskbar tweaks (auto-hide, volume wheel, Explorer titles)
     --alttab        the Alt+Tab switcher
     --dock          the quick launch dock on the screen edge
+    --flottante     the floating taskbar at the bottom (hides the Windows taskbar while it runs)
     --arreter       stop every widget
     --desinstaller  remove everything
 """
@@ -32,9 +33,9 @@ import psutil
 
 APP = "WidgetsBureau"
 TITLE = "Widgets Bureau"
-VERSION = "2.5.5"
-MODES = ("ile", "moniteur", "disques", "barre", "alttab", "dock", "journee", "mails", "reseau", "majs",
-         "pensebete")
+VERSION = "2.7.6"
+MODES = ("ile", "moniteur", "disques", "barre", "alttab", "dock", "flottante", "journee", "mails", "reseau",
+         "majs", "pensebete")
 FROZEN = getattr(sys, "frozen", False)
 WIDGETS = Path(__file__).resolve().parent.parent  # source folders when not frozen
 
@@ -80,6 +81,9 @@ def run_mode(name):
         mod.Switcher().run()
     elif name == "dock":
         mod.Dock().run()
+    elif name == "flottante":
+        mod.crash_log()
+        mod.Flottante().run()
     elif name in CARD_CLASSES:  # the information cards (carte.py)
         from commun import get_place
         if get_place(name) == "bulle":
@@ -112,6 +116,11 @@ def stop_all():
             pass
     try:
         load("barre").set_autohide(False)  # never leave the taskbar hidden
+    except Exception:
+        pass
+    try:
+        from commun import show_taskbar
+        show_taskbar()  # the floating bar hides it while it runs
     except Exception:
         pass
 

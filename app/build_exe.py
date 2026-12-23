@@ -16,11 +16,12 @@ WIDGETS = HERE.parent
 BUILD = Path(os.environ.get("LOCALAPPDATA", WIDGETS)) / "WidgetsBureau-build"
 VENV = BUILD / "venv"
 STAGE = BUILD / "src"
-MODULES = ("ile", "moniteur", "disques", "barre", "alttab", "dock", "journee", "mails", "reseau", "majs",
+MODULES = ("ile", "moniteur", "disques", "barre", "alttab", "dock", "flottante", "journee", "mails", "reseau", "majs",
            "pensebete")
 PACKAGES = ["pyinstaller", "psutil", "pywin32", "pillow", "winrt-runtime",
             "winrt-Windows.Media.Control", "winrt-Windows.Storage.Streams",
-            "winrt-Windows.Foundation", "winrt-Windows.Foundation.Collections"]
+            "winrt-Windows.Foundation", "winrt-Windows.Foundation.Collections",
+            "winrt-Windows.Devices.Radios", "pycaw", "comtypes"]
 
 
 def version():
@@ -34,7 +35,8 @@ def venv_python():
     py = VENV / "Scripts" / "python.exe"
     if not py.exists():
         subprocess.run([sys.executable, "-m", "venv", str(VENV)], check=True)
-        subprocess.run([str(py), "-m", "pip", "install", "-q", *PACKAGES], check=True)
+    # every time: adds the packages a newer widget needs to an older build venv (quick when present)
+    subprocess.run([str(py), "-m", "pip", "install", "-q", *PACKAGES], check=True)
     return py
 
 
@@ -44,7 +46,7 @@ def main():
     shutil.rmtree(STAGE, ignore_errors=True)
     STAGE.mkdir(parents=True)
     shutil.copy2(WIDGETS / "commun.py", STAGE / "commun.py")
-    for helper in ("optimise", "stockage", "carte", "sources", "infos"):
+    for helper in ("optimise", "stockage", "carte", "sources", "mises_a_jour", "infos", "controles", "icones"):
         shutil.copy2(WIDGETS / f"{helper}.py", STAGE / f"{helper}.py")
     for name in MODULES:
         shutil.copy2(WIDGETS / name / f"{name}.pyw", STAGE / f"{name}.py")
@@ -60,8 +62,8 @@ def main():
             "--specpath", str(BUILD)]
     for asset in ("centre.ico", "logo.png"):
         args += ["--add-data", f"{HERE / asset}{os.pathsep}."]
-    for name in (*MODULES, "commun", "optimise", "stockage", "carte", "sources", "infos", "centre", "optimisation",
-                 "win32pdh", "pythoncom", "win32com.client", "winsound"):
+    for name in (*MODULES, "commun", "optimise", "stockage", "carte", "sources", "mises_a_jour", "infos", "controles", "icones", "centre", "optimisation",
+                 "pycaw.pycaw", "comtypes.stream", "win32pdh", "pythoncom", "win32com.client", "winsound"):
         args += ["--hidden-import", name]
     args.append(str(STAGE / "widgets_bureau.py"))
     subprocess.run(args, check=True)
